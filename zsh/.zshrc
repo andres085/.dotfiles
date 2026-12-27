@@ -137,6 +137,7 @@ esac
 # pnpm end
 export PATH=$PATH:$HOME/go/bin
 export PATH="$HOME/.local/bin:$PATH"
-alias claude-personal='CLAUDE_CONFIG_DIR=~/.claude-personal command claude'
-alias claude-work='CLAUDE_CONFIG_DIR=~/.claude-work command claude'
+alias claude-personal='CLAUDE_CONFIG_DIR=~/.claude-personal CLAUDE_CODE_TMPDIR=~/.cache/claude-personal-tmp command claude'
+alias claude-work='CLAUDE_CONFIG_DIR=~/.claude-work CLAUDE_CODE_TMPDIR=~/.cache/claude-work-tmp command claude'
 eval "$(direnv hook zsh)"
+

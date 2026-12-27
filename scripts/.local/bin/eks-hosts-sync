@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+#
+# eks-hosts-sync — point /etc/hosts at the CURRENT control-plane ENI IPs of an
+# EKS cluster, so kubectl works from this laptop.
+#
+# Why this is needed at all: the cluster's private endpoint hostname only
+# resolves to private IPs from inside the VPC (Route53 private hosted zone).
+# From here, public DNS returns the PUBLIC endpoint IPs, which are blocked by
+# the cluster's publicAccessCidrs. The private IPs are reachable through the
+# Tailscale subnet router, so the fix is to resolve the hostname to them by
+# hand — which is what this script automates.
+#
+# Why it has to be re-run: AWS recreates the control-plane ENIs on cluster
+# upgrades and maintenance, and their IPs change. The symptom is kubectl
+# failing with `dial tcp <ip>:443: i/o timeout` (a TCP timeout, NOT an auth
+# error). If you instead get "the server has asked for the client to provide
+# credentials", that is expired AWS creds, not this.
+#
+# Note `dig`/`getent` will happily confirm a stale entry, because
+# systemd-resolved answers from /etc/hosts too (with TTL 0). Don't trust them
+# to validate this; trust the AWS API, which is what this script queries.
+#
+# Usage:
+#   eks-hosts-sync                    # defaults to eks-development
+#   eks-hosts-sync my-other-cluster
+#   eks-hosts-sync --check            # report drift, change nothing (no sudo)
+#
+# Writing needs root, so it re-execs itself with sudo unless --check is given.
+
+set -euo pipefail
+
+CHECK_ONLY=false
+CLUSTER="eks-development"
+for arg in "$@"; do
+  case "$arg" in
+    --check) CHECK_ONLY=true ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) CLUSTER="$arg" ;;
+  esac
+done
+
+MARKER="# ${CLUSTER} control-plane ENI (managed by eks-hosts-sync)"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+command -v aws >/dev/null || die "aws CLI not found"
+
+# The hostname comes from the kubeconfig rather than being hardcoded, so this
+# keeps working if the cluster is recreated with a different endpoint id.
+HOST=$(kubectl config view -o jsonpath="{.clusters[?(@.name=='$CLUSTER')].cluster.server}" 2>/dev/null \
+        | sed -E 's#^https?://##; s#/.*##')
+if [[ -z "$HOST" ]]; then
+  # Fall back to the current context (kubeconfig names EKS clusters by ARN).
+  HOST=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null \
+          | sed -E 's#^https?://##; s#/.*##')
+fi
+[[ -n "$HOST" ]] || die "could not determine the API server hostname from kubeconfig"
+
+if ! aws sts get-caller-identity >/dev/null 2>&1; then
+  die "AWS credentials are expired or missing — authenticate first, then re-run."
+fi
+
+IPS=$(aws ec2 describe-network-interfaces \
+        --filters "Name=description,Values=*${CLUSTER}*" \
+        --query 'NetworkInterfaces[].PrivateIpAddress' --output text 2>/dev/null | tr '\t' '\n' | sort -u)
+[[ -n "$IPS" ]] || die "no ENIs found for '${CLUSTER}' — check the cluster name and your region/profile"
+
+CURRENT=$(grep -F "$HOST" /etc/hosts 2>/dev/null | awk '{print $1}' | sort -u || true)
+WANTED=$(echo "$IPS")
+
+echo "cluster : $CLUSTER"
+echo "host    : $HOST"
+echo "en AWS  : $(echo $WANTED | tr '\n' ' ')"
+echo "en hosts: $(echo ${CURRENT:-<ninguna>} | tr '\n' ' ')"
+
+if [[ "$CURRENT" == "$WANTED" ]]; then
+  echo "=> /etc/hosts ya está al día, nada que hacer."
+  exit 0
+fi
+
+echo "=> DRIFT detectado."
+$CHECK_ONLY && { echo "   (--check: no se modifica nada)"; exit 1; }
+
+# Re-exec with sudo only once we know a write is actually needed.
+if [[ $EUID -ne 0 ]]; then
+  echo "   escribiendo /etc/hosts con sudo..."
+  exec sudo -- "$0" "$CLUSTER"
+fi
+
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+# Drop every existing line for this hostname, ours or hand-made, then re-add.
+grep -vF "$HOST" /etc/hosts > "$TMP"
+while read -r ip; do
+  [[ -n "$ip" ]] && printf '%s %s  %s\n' "$ip" "$HOST" "$MARKER" >> "$TMP"
+done <<< "$WANTED"
+
+cp /etc/hosts "/etc/hosts.bak.eks-hosts-sync"
+cat "$TMP" > /etc/hosts
+echo "=> actualizado (backup en /etc/hosts.bak.eks-hosts-sync)"
+echo "   probá: kubectl get ns"

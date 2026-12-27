@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Cambia el tema de i3 + polybar + picom a la vez.
+# Un tema = un archivo con el mismo nombre en la carpeta themes/ de cada programa.
+set -euo pipefail
+I=~/.config/i3/themes P=~/.config/polybar/themes C=~/.config/picom/themes
+t="${1:-}"
+if [ -z "$t" ] || [ "$t" = active ] || [ ! -f "$I/$t.conf" ] || [ ! -f "$P/$t.ini" ] || [ ! -f "$C/$t.conf" ]; then
+  echo "Uso: i3-neon <tema>"
+  echo "Temas: $(cd "$I" && ls ./*.conf | sed 's|^\./||; s|\.conf$||' | grep -vx active | xargs)"
+  echo "Activo: $(basename "$(readlink "$I/active.conf")" .conf)"
+  exit 1
+fi
+ln -sfn "$t.conf" "$I/active.conf"
+ln -sfn "$t.ini"  "$P/active.ini"
+ln -sfn "$t.conf" "$C/active.conf"
+i3-msg -q reload
+polybar-msg cmd restart >/dev/null 2>&1 || true
+pkill -USR1 -x picom || true   # SIGUSR1 = releer configuracion
+echo "Tema activo: $t"

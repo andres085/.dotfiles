@@ -6,12 +6,20 @@ exec_always --no-startup-id ~/.config/polybar/launch_polybar.sh
 exec_always --no-startup-id ~/.config/i3/set_wallpapers.sh
 
 exec --no-startup-id env QT_QPA_PLATFORMTHEME=qt5ct
+exec --no-startup-id blueman-applet
 
 exec --no-startup-id picom --backend glx -b
+# Permite que picom aplique frame-opacity a las barras de titulo
+exec_always --no-startup-id ~/.local/bin/i3-frame-extents
+exec --no-startup-id copyq
 exec --no-startup-id systemctl --user enable --now ulauncher
+exec --no-startup-id kded6
 exec_always --no-startup-id xrandr --output HDMI-A-0 --left-of eDP --auto
 
 font pango:FiraMono Nerd Font 14
+
+# Tema de colores activo (se cambia con el comando: i3-neon)
+include ~/.config/i3/themes/active.conf
 
 
 # Start XDG autostart .desktop files using dex. See also
@@ -80,7 +88,7 @@ bindsym $mod+Shift+semicolon move right
 bindsym $mod+f fullscreen toggle
 
 # Lock screen
-bindsym $mod+l exec --no-startup-id i3lock -i ~/Pictures/block_screen.png
+bindsym $mod+l exec --no-startup-id i3lock -i ~/Pictures/block_screen_lock.png
 
 # change container layout (stacked, tabbed, toggle split)
 # bindsym $mod+s layout stacking

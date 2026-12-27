@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# i3 no publica _NET_FRAME_EXTENTS y sin eso picom ignora frame-opacity.
+# Este script declara el tamaño del marco de cada ventana y escucha los cambios.
+set -uo pipefail
+
+update() {
+  i3-msg -t get_tree | jq -r '
+    .. | objects
+    | select(.window != null and .type != "dockarea" and .window_properties.class != "Polybar")
+    | ([.current_border_width, 0] | max) as $b
+    | if .fullscreen_mode > 0 or .border == "none" then "\(.window) 0,0,0,0"
+      else "\(.window) \($b),\($b),\(if .border == "normal" then .deco_rect.height else $b end),\($b)" end
+  ' | while read -r id ext; do
+    xprop -id "$id" -f _NET_FRAME_EXTENTS 32c -set _NET_FRAME_EXTENTS "$ext" 2>/dev/null
+  done
+}
+
+update
+# Termina solo cuando i3 se reinicia; exec_always lo vuelve a lanzar.
+i3-msg -t subscribe -m '["window"]' \
+  | jq --unbuffered -r 'select(.change | IN("new", "move", "floating", "fullscreen_mode")) | .change' \
+  | while read -r _; do update; done

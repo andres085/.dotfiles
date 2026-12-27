@@ -1,0 +1,6 @@
+# i3 no arranca una sesion Plasma completa, asi que KDE no sabe que
+# menu de aplicaciones usar (plasma-applications.menu). Sin esto,
+# kbuildsycoca6 no termina de indexar bien los servicios y Dolphin
+# nunca reconoce los "Open With" que ya elegiste (siempre vuelve a
+# preguntar y genera copias *-2, *-3, etc. en ~/.local/share/applications).
+export XDG_MENU_PREFIX=plasma-

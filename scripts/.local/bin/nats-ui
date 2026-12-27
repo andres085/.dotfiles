@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+#
+# nats-ui — run NUI (the NATS web UI) on this laptop against a cluster's NATS,
+# for ad-hoc inspection: what is inside a stream, a KV bucket, a stuck message.
+# Day-to-day observability lives in Prometheus/Grafana; this is the break-glass
+# tool for when you need to look at message contents.
+#
+# How it works:
+#   1. kubectl port-forward svc/nats, bound to the docker bridge IP (not
+#      0.0.0.0), so only this host and its containers can reach it.
+#   2. NUI runs in a hardened, throwaway container (non-root, read-only fs,
+#      no capabilities, in-memory DB) published on 127.0.0.1 only.
+#   3. NUI starts with one preloaded connection to that port-forward.
+#   4. Ctrl-C (or the port-forward dying) removes the container and the tunnel.
+#      Nothing is kept between runs.
+#
+# WARNING: our NATS has no auth, so this connection has FULL access. NUI shows
+# edit/purge/delete buttons everywhere and they work. Look, don't touch.
+#
+# Usage:
+#   nats-ui dev                 # eks-development
+#   nats-ui integration         # eks-integration
+#   nats-ui prod                # eks-production, asks for confirmation
+#   nats-ui <kube-context>      # any other context
+#
+# Options (env vars):
+#   NATS_NAMESPACE   namespace of the nats service   (default: default)
+#   NATS_SERVICE     name of the nats service        (default: nats)
+#   NATS_LOCAL_PORT  local port for the port-forward (default: 14222)
+#   NUI_PORT         local port for the UI           (default: 31311)
+#   NUI_IMAGE        NUI image                       (default: v0.11.0 pinned)
+#
+# Remember `export AWS_PROFILE=<env>` first, as for any kubectl work.
+
+set -euo pipefail
+
+usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; }
+
+[[ $# -eq 1 ]] || { usage; exit 1; }
+case "$1" in
+  -h|--help)   usage; exit 0 ;;
+  dev)         ENV=dev;         CONTEXT=eks-development ;;
+  integration) ENV=integration; CONTEXT=eks-integration ;;
+  prod)        ENV=prod;        CONTEXT=eks-production ;;
+  *)           ENV="$1";        CONTEXT="$1" ;;
+esac
+
+NAMESPACE="${NATS_NAMESPACE:-default}"
+SERVICE="${NATS_SERVICE:-nats}"
+LOCAL_PORT="${NATS_LOCAL_PORT:-14222}"
+UI_PORT="${NUI_PORT:-31311}"
+# v0.11.0 (2026-12-12), pinned by digest. Bump by hand after checking the release notes.
+IMAGE="${NUI_IMAGE:-ghcr.io/nats-nui/nui@sha256:bdc1874a75c348212ae12cc977b775ed9405e528dfe530b9a4282cc7fc1a6c62}"
+CONTAINER="nats-ui-${ENV}"
+
+die() { echo "nats-ui: $*" >&2; exit 1; }
+
+for bin in kubectl docker curl; do
+  command -v "$bin" >/dev/null || die "$bin not found"
+done
+kubectl config get-contexts -o name | grep -qx "$CONTEXT" \
+  || die "kube context '$CONTEXT' not found (kubectl config get-contexts)"
+[[ -n "${AWS_PROFILE:-}" ]] || echo "nats-ui: AWS_PROFILE is not set; kubectl may fail to authenticate" >&2
+docker container inspect "$CONTAINER" >/dev/null 2>&1 \
+  && die "container $CONTAINER already exists (docker rm -f $CONTAINER)"
+
+if [[ "$ENV" == prod ]]; then
+  echo "You are about to open NUI against PRODUCTION NATS with full access."
+  read -r -p "Type 'prod' to continue: " answer
+  [[ "$answer" == prod ]] || die "aborted"
+fi
+
+# The container reaches the port-forward through the docker bridge gateway.
+BRIDGE_IP="$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')"
+[[ -n "$BRIDGE_IP" ]] || die "could not find the docker bridge IP"
+
+kubectl --context "$CONTEXT" -n "$NAMESPACE" get svc "$SERVICE" >/dev/null \
+  || die "service $NAMESPACE/$SERVICE not reachable in $CONTEXT (VPN? AWS_PROFILE?)"
+
+CTX_DIR="$(mktemp -d)"
+PF_PID=""
+cleanup() {
+  trap - EXIT INT TERM
+  echo; echo "nats-ui: cleaning up"
+  docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+  [[ -n "$PF_PID" ]] && kill "$PF_PID" 2>/dev/null || true
+  rm -rf "$CTX_DIR"
+}
+trap cleanup EXIT INT TERM
+
+kubectl --context "$CONTEXT" -n "$NAMESPACE" port-forward \
+  --address "$BRIDGE_IP" "svc/$SERVICE" "$LOCAL_PORT:4222" >/dev/null &
+PF_PID=$!
+
+for _ in $(seq 1 30); do
+  (exec 3<>"/dev/tcp/$BRIDGE_IP/$LOCAL_PORT") 2>/dev/null && break
+  kill -0 "$PF_PID" 2>/dev/null || die "port-forward exited"
+  sleep 0.5
+done
+(exec 3<>"/dev/tcp/$BRIDGE_IP/$LOCAL_PORT") 2>/dev/null || die "port-forward not ready"
+
+# NUI imports every <name>.json here as a connection called <name>.
+# The container runs as uid 1001, so the files must be world-readable (no secrets in them).
+CONN_NAME="$(tr '[:lower:]' '[:upper:]' <<<"$ENV")"
+printf '{"description":"%s NATS via port-forward","url":"nats://%s:%s"}\n' \
+  "$ENV" "$BRIDGE_IP" "$LOCAL_PORT" > "$CTX_DIR/$CONN_NAME.json"
+chmod 755 "$CTX_DIR"; chmod 644 "$CTX_DIR/$CONN_NAME.json"
+
+docker run -d --rm --name "$CONTAINER" \
+  --user 1001:1001 --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /db:rw,uid=1001,gid=1001,mode=0700,size=100m \
+  --tmpfs /tmp:rw,size=50m \
+  -v "$CTX_DIR:/nats-cli-contexts:ro" \
+  -p "127.0.0.1:$UI_PORT:31311" \
+  "$IMAGE" --nats-cli-contexts=/nats-cli-contexts >/dev/null
+
+for _ in $(seq 1 30); do
+  curl -fsS "http://127.0.0.1:$UI_PORT/health" >/dev/null 2>&1 && break
+  sleep 0.5
+done
+curl -fsS "http://127.0.0.1:$UI_PORT/health" >/dev/null 2>&1 \
+  || { docker logs "$CONTAINER" >&2 || true; die "NUI did not become healthy"; }
+
+cat <<EOF
+
+  NUI is up:  http://127.0.0.1:$UI_PORT
+  Connection: $CONN_NAME -> $CONTEXT $NAMESPACE/$SERVICE
+  FULL ACCESS (no NATS auth). Look, don't touch: no purge, delete or edit.
+
+  Ctrl-C to stop and clean up.
+EOF
+
+# Stay up while the tunnel lives; if the nats pod restarts the tunnel dies and we clean up.
+wait "$PF_PID" || true
+echo "nats-ui: port-forward ended"

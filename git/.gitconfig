@@ -2,5 +2,15 @@
 	email = andresito.martinez1985@gmail.com
 	name = andres085
 
-[includeIf "gitdir:/mnt/data/Documents/Proyectos/Nvisionx/"]
+[includeIf "gitdir:~/Documents/Proyectos/Nvisionx/"]
 	path = ~/.gitconfig-work
+[core]
+	editor = nvim
+[credential "https://github.com"]
+	helper = 
+	helper = !/usr/bin/gh auth git-credential
+[credential "https://gist.github.com"]
+	helper = 
+	helper = !/usr/bin/gh auth git-credential
+[credential]
+	helper = store
